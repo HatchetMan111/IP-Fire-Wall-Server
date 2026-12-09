@@ -269,15 +269,24 @@ if [ "$VM_EXISTS" = "1" ]; then
   fi
 else
   msg "Erstelle VM $VMID ($VM_HOSTNAME): ${CORES} vCPU, ${MEMORY} MB RAM, ${DISK} GB auf $STORAGE …"
+  # Bootweg UEFI/q35 + VirtIO-SCSI + SATA-CD ist Pflicht: Mit SeaBIOS +
+  # IDE-CD (bzw. Default-MegaRAID-SCSI) stoppt der IPFire-Installer-Kernel
+  # (6.18-ipfire) mit "VFS: Unable to mount root fs on unknown-block(0,0)",
+  # weil Syslinux das zstd-komprimierte instroot-Initrd nicht sauber
+  # entpackt. Per OVMF/GRUB bootet er fehlerfrei bis zur Sprachauswahl
+  # (live an VM 114 auf Proxmox VE 10.1/QEMU 10.1 verifiziert).
   run_cmd qm create "$VMID" \
     --name "$VM_HOSTNAME" \
     --ostype l26 \
+    --machine q35 --bios ovmf \
+    --efidisk0 "${STORAGE}:1" \
     --cores "$CORES" --sockets 1 --memory "$MEMORY" \
+    --scsihw virtio-scsi-single \
     --scsi0 "${STORAGE}:${DISK},iothread=1" \
-    --ide2 "${ISO_PATH},media=cdrom" \
+    --sata2 "${ISO_PATH},media=cdrom" \
     --net0 "virtio,bridge=${WAN_BRIDGE}" \
     --net1 "virtio,bridge=${LAN_BRIDGE}" \
-    --boot "order=ide2;scsi0" \
+    --boot "order=sata2;scsi0" \
     --onboot 1 \
     --agent enabled=1 \
     --description "IPFire Firewall (WAN=${WAN_BRIDGE}, LAN=${LAN_BRIDGE}) - Setup-Wizard in der Proxmox-Konsole durchklicken, danach Web-UI https://<LAN-IP>:444"

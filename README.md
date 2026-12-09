@@ -42,7 +42,7 @@ Für den Produktivbetrieb bleibt die Empfehlung: zweite NIC (oder USB-NIC) am Ho
 1. Prüft root, `qm`/`pvesh`/`curl`, Storage `local-lvm` und die WAN-Bridge; fehlt die LAN-Bridge, legt er sie bei freier 2. Kabel-NIC selbst an (s. „Netzwerk“ oben) oder fällt auf das Single-Bridge-Labor zurück
 2. Ermittelt die **nächste freie VM-ID** (oder findet eine vorhandene VM namens `ipfire` – der Einzeiler ist idempotent und erstellt nichts doppelt; eine vorhandene VM wird bei Bedarf automatisch auf die korrekten Bridges umverdrahtet)
 3. Lädt die aktuelle IPFire-x86_64-ISO von ipfire.org (falls noch nicht vorhanden) nach `/var/lib/vz/template/iso/`
-4. Erstellt die VM: **2 vCPU, 4096 MB RAM, 16 GB Disk** auf `local-lvm`, `net0` = WAN-Bridge, `net1` = LAN-Bridge, ISO als CD-ROM, Bootreihenfolge CD zuerst, **`onboot: 1`** (reboot-sicher)
+4. Erstellt die VM: **2 vCPU, 4096 MB RAM, 16 GB Disk** auf `local-lvm`, `net0` = WAN-Bridge, `net1` = LAN-Bridge, ISO als CD-ROM an `sata2`, **UEFI-Boot (q35 + OVMF + EFI-Disk, VirtIO-SCSI)** — der UEFI-Bootweg ist Pflicht, sonst stoppt der Installer-Kernel mit `VFS: Unable to mount root fs` (s. Debugging). Bootreihenfolge CD zuerst, **`onboot: 1`** (reboot-sicher)
 5. Startet die VM und verifiziert: läuft, `net0`/`net1` korrekt verdrahtet, `onboot` aktiv, ISO vorhanden
 
 ### Konfiguration per Umgebung (alles optional)
@@ -86,7 +86,7 @@ Der Einzeiler stellt die VM nur bereit (Boot vom ISO). Die eigentliche IPFire-In
    - `BTRFS` – als **experimentell** markiert (Copy-on-Write); für eine produktive Firewall **nicht** wählen
 5. Der Installer partitioniert, formatiert (**ext4** auf der Datenpartition) und kopiert das System. Danach kommt die Aufforderung zum **Reboot**
 
-> **Wichtig nach dem Reboot:** Damit die VM garantiert von der installierten Disk startet statt wieder im ISO-Installer zu landen, in der Proxmox-UI bei der VM einmalig die Bootreihenfolge umstellen: **VM → Optionen → Bootreihenfolge** → `scsi0` (Festplatte) an erste Stelle ziehen — oder unter **Hardware** das CD-ROM-Laufwerk (`ide2`, das IPFire-ISO) entfernen/deaktivieren und die VM neu starten.
+> **Wichtig nach dem Reboot:** Damit die VM garantiert von der installierten Disk startet statt wieder im ISO-Installer zu landen, in der Proxmox-UI bei der VM einmalig die Bootreihenfolge umstellen: **VM → Optionen → Bootreihenfolge** → `scsi0` (Festplatte) an erste Stelle ziehen — oder unter **Hardware** das CD-ROM-Laufwerk (`sata2`, das IPFire-ISO) entfernen/deaktivieren und die VM neu starten. **UEFI (OVMF/q35) dabei unbedingt aktiv lassen** — mit SeaBIOS-Klassikboot startet der IPFire-Installer in eine Kernel-Panic (s. Debugging).
 
 ### Phase 2: Initial-Setup (Step 4 der offiziellen Doku)
 
@@ -210,6 +210,14 @@ Bei Fehlern gibt das Script die **komplette Fehlerkette** aus (Exit-Code, Zeile,
 bash -x install/ipfire.sh        # oder den Einzeiler mit bash -x davor
 ```
 
+### Bekanntes Problem: Kernel-Panic `VFS: Unable to mount root fs on unknown-block(0,0)`
+
+**Symptom:** Die VM bootet vom ISO, nach etwa einer halben Sekunde Kernel-Boot erscheint `Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0)` und der Installer startet nie.
+
+**Ursache (live diagnostiziert, VM 114 auf Proxmox VE 10.1/QEMU 10.1):** Der IPFire-Installer-Kernel (6.18-ipfire) bekommt sein Installer-Rootfs als zstd-komprimiertes Initrd (`instroot`, 54 MB). Über den klassischen SeaBIOS/Syslinux-Bootpfad (IDE-CD + Default-SCSI-Controller) wird das Initrd in dieser QEMU-Kombination nicht sauber entpackt/gemountet — die ISO selbst ist dabei intakt (MD5 von `distro.img` gegen die Prüfsumme in der ISO geprüft). Auch ein Wechsel IDE→SATA-CD allein hilft nicht.
+
+**Fix (ist im Installer-Script jetzt Standard):** VM auf **UEFI** stellen — Machine `q35`, BIOS `OVMF` mit EFI-Disk, VirtIO-SCSI-Controller (`virtio-scsi-single`) und ISO als SATA-CD (`sata2`). Dann bootet GRUB von der ISO, der Installer mountet die Verteilung von `/dev/sr0` und erreicht fehlerfrei die Sprachauswahl. Von Hand in der GUI umstellen: VM herunterfahren → **Hardware**: CD-ROM entfernen, SATA-CD hinzufügen, SCSI-Controller auf VirtIO-SCSI stellen → **Optionen**: Machine `q35`, BIOS `OVMF (UEFI)`, Bootreihenfolge `sata2` vor `scsi0`. **Niemals zurück auf SeaBIOS wechseln**, sonst kommt die Panic wieder.
+
 Offline testen (Mocks für `qm`/`pvesh`/`pvesm`/`ip`/`curl`, Dry-Run, Fehlfall fehlende LAN-Bridge):
 
 ```bash
@@ -225,7 +233,8 @@ Offline testen (Mocks für `qm`/`pvesh`/`pvesm`/`ip`/`curl`, Dry-Run, Fehlfall f
 - [x] Szenario freie 2. NIC: LAN-Bridge wird automatisch angelegt (Stanza + Backup + `ifreload`), VM korrekt verdrahtet
 - [x] Szenario Upgrade: Labor-VM wird beim Re-Run automatisch auf die echte LAN-Bridge umverdrahtet
 - [x] Strenger Modus (`AUTO_CREATE_LAN_BRIDGE=0`, `SINGLE_BRIDGE_FALLBACK=0`): Abbruch mit erklärenden Optionen
-- [ ] **Live-Lauf auf einem echten Proxmox-Host – offen.** Erfordert die Klärung der zweiten Bridge/NIC auf dem Zielhost und den Setup-Wizard in der Konsole; danach Reboot-Test (VM-Host-Reboot → IPFire startet per `onboot`, Web-UI auf `:444` wieder erreichbar).
+- [x] **Live-Lauf auf ProxSmartHome (VM 114):** Einzeiler erstellt die VM im Single-Bridge-Labor; Kernel-Panic im SeaBIOS-Bootweg per Screenshot/MD5-Check diagnostiziert und per UEFI/q35/VirtIO-SCSI/SATA-CD behoben — Installer erreicht die Sprach-/Welcome-Stufe (Screenshot-verifiziert). Script-Defaults sind entsprechend angepasst
+- [ ] **Offen:** Wizard-Abschluss in der Konsole (ext4, RED/GREEN, Passwörter) + Reboot-Test (VM-Host-Reboot → IPFire startet per `onboot`, Web-UI auf `:444` wieder erreichbar) + Produktiv-Umbau mit zweiter NIC
 
 ## Lizenz & Rechtliches
 
