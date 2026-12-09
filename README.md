@@ -66,17 +66,113 @@ Beispiel:
 LAN_BRIDGE=vmbr2 MEMORY=8192 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IP-Fire-Wall-Server/main/install/ipfire.sh)"
 ```
 
-## Nach der Installation: Setup-Wizard (einmalig, ~5 Min.)
+## Installation über die Proxmox-Oberfläche (GUI) Schritt für Schritt
 
-Das Script kann den IPFire-Setup-Assistenten nicht ersetzen – Passwörter und Zonen vergibt man einmalig interaktiv:
+Der Einzeiler stellt die VM nur bereit (Boot vom ISO). Die eigentliche IPFire-Installation läuft einmalig im **Installer in der Proxmox-Konsole** und besteht aus drei Phasen: (1) Partitionierung/Dateisystem, (2) Initial-Setup, (3) Netzwerk-Setup. Die Reihenfolge unten entspricht den offiziellen Schritten 3–5 der [IPFire-Dokumentation](https://www.ipfire.org/docs/installation).
 
-1. Proxmox-UI → VM `ipfire` → **Konsole** öffnen, VM bootet vom ISO
-2. Wizard durchklicken: Hostname, Domain, `root`- und `admin`-Passwort, Zeitzone
-3. **Netzwerk-Zonen zuordnen:** `net0` (Bridge `vmbr0`) = **RED/WAN**, `net1` (Bridge `vmbr1`) = **GREEN/LAN** – anhand der angezeigten Schnittstellen/MACs prüfen, welcher Port am Modem bzw. am Switch hängt
-4. LAN-IP vergeben, z. B. `192.168.10.1/24` (darf nicht mit dem bestehenden Netz kollidieren)
-5. Danach die ISO-Einbindung entfernen und Bootreihenfolge auf Disk stellen (Proxmox-UI → VM → Hardware/Options) – oder einfach so lassen, IPFire bootet nach der Installation von der Disk
+### Phase 0: Konsole öffnen
 
-Web-UI danach: **`https://<LAN-IP>:444`** (Benutzer `admin`). Dort u. a. DHCP im GREEN-Netz aktivieren und die FritzBox/zweitgerät als WLAN-/DECT-Gerät hinter IPFire betreiben, falls IPFire der Hauptrouter wird.
+1. Proxmox-Web-UI öffnen → links den Host (z. B. `ProxSmartHome`) → VM **`ipfire` (VMID 114)** auswählen
+2. Oben **„Konsole“** klicken (xterm.js oder noVNC – geht beides). Die VM bootet vom ISO und zeigt das IPFire-Bootmenü: **Enter** drücken, um den Installer zu starten (serielle Konsole nur wählen, wenn man sie ausdrücklich braucht)
+
+### Phase 1: Installer – Partitionierung und Dateisystem (ext4)
+
+1. **Sprache** wählen (Installer-Sprache; die Web-UI später ist Deutsch/Englisch umschaltbar)
+2. **Welcome → „Start installation“**, Lizenzbedingungen akzeptieren
+3. **Partitioning and Formatting:** Der Installer formatiert die ausgewählte Disk komplett (**alle Daten auf der VM-Disk werden gelöscht** — in dieser VM ist das unkritisch, es ist eine frische 16-GB-Disk). Hat die VM nur eine Disk, wird sie automatisch genommen; bei mehreren Disks die `scsi0` (16 GB) wählen
+4. **Filesystem options – hier `ext4` wählen.** Zur Auswahl stehen laut offizieller Doku:
+   - **`ext4` (empfohlen)** – Standard-Dateisystem, ausgetestet und stabil; die richtige Wahl für diese VM
+   - `XFS` – robustes Server-Dateisystem, ebenfalls möglich, aber unnötig für eine Firewall-VM
+   - `BTRFS` – als **experimentell** markiert (Copy-on-Write); für eine produktive Firewall **nicht** wählen
+5. Der Installer partitioniert, formatiert (**ext4** auf der Datenpartition) und kopiert das System. Danach kommt die Aufforderung zum **Reboot**
+
+> **Wichtig nach dem Reboot:** Damit die VM garantiert von der installierten Disk startet statt wieder im ISO-Installer zu landen, in der Proxmox-UI bei der VM einmalig die Bootreihenfolge umstellen: **VM → Optionen → Bootreihenfolge** → `scsi0` (Festplatte) an erste Stelle ziehen — oder unter **Hardware** das CD-ROM-Laufwerk (`ide2`, das IPFire-ISO) entfernen/deaktivieren und die VM neu starten.
+
+### Phase 2: Initial-Setup (Step 4 der offiziellen Doku)
+
+Nach dem Reboot startet IPFire von Disk und fragt der Reihe nach ab:
+
+1. **Keyboard mapping:** Tastaturlayout wählen (deutsch = `de`/`German`)
+2. **Timezone:** `Europe/Berlin`
+3. **Hostname:** z. B. `ipfire`
+4. **Domain Name:** z. B. `lan` (oder `localdomain`)
+5. **Passwörter (zwei getrennte Bildschirme):**
+   - `root`-Passwort – nur für die Kommandozeile (Konsole/SSH), **nicht** für die Web-UI. Tipp zum Tippen: Es werden **keine Zeichen angezeigt**, einfach blind tippen und Enter; max. 50 Zeichen
+   - `admin`-Passwort – für die **Web-UI** (das ist der Login, den man später täglich braucht)
+   - Starke, unterschiedliche Passwörter wählen und beide **dokumentieren** (Passwortmanager) — ohne sie kommt man weder ins Web-UI noch auf die Konsole
+
+### Phase 3: Netzwerk-Setup (Step 5 der offiziellen Doku)
+
+1. **Network configuration type:** `GREEN + RED` wählen (zwei Netze: GREEN = LAN innen, RED = WAN/Internet außen) — exakt die Topologie, die dieses Script mit zwei NICs liefert
+2. **NICs zuordnen (Drivers and card assignments):** Jede Zone braucht eine Netzwerkkarte. Der Wizard listet die gefundenen Karten mit MAC-Adressen. Die Zuordnung muss stimmen:
+   - **RED** = die VM-NIC `net0` (Bridge `vmbr0` bzw. `vmbr1` im Produktiv-Aufbau, s. u.) → Kabel zum Modem/ONT bzw. zum WAN-Port des vorhandenen Routers
+   - **GREEN** = die VM-NIC `net1` (Bridge `vmbr1` bzw. `vmbr0`) → Kabel zum LAN-Switch
+   - **So prüft man die MACs:** In der Proxmox-UI unter **VM → Hardware** stehen bei `net0`/`net1` die MAC-Adressen. Diese mit der Liste im Wizard abgleichen, statt zu raten
+   - **Im Single-Bridge-Labor** (nur eine physische NIC am Host, beide VM-NICs auf `vmbr0`) ist die Zuordnung egal, weil beide Karten am selben Segment hängen — das ist nur zum Testen gedacht, nicht produktiv
+   - Offizieller Praxistipp der Doku: Wenn nach der Installation nichts ins Internet geht, sind meist die Kabel vertauscht — einfach RED/GREEN-Kabel tauschen (Modem ggf. kurz neu starten, es erkennt die neue MAC als neues Gerät)
+3. **GREEN-Adresse setzen:** z. B. `192.168.10.1` mit Maske `255.255.255.0` (Standard: `.1` im LAN-Bereich). Wichtig: Diese IP darf **nicht** im bestehenden Host-/Heimnetz liegen (bei ProxSmartHome ist das `10.120.1.0/24`, also kein Konflikt mit `192.168.10.0/24`)
+4. **RED-Adresse/Verbindungstyp:** Hängt RED hinter der bestehenden FritzBox (Test-/Zwischenbetrieb), Verbindungstyp **DHCP** wählen — IPFire bezieht dann seine WAN-IP von der FritzBox (Doppel-NAT, für Tests ok). Erst im Produktiv-Umbau (Modem im Bridge-Mode direkt an RED) kommen die ISP-Zugangsdaten bzw. statischen Werte vom Provider hierher
+5. **DHCP-Server für GREEN aktivieren:** Haken setzen und einen Bereich **innerhalb** des GREEN-Subnetzes eintragen, z. B. `192.168.10.100`–`192.168.10.200`. Weder die `.1` (IPFire selbst) noch die `.255` (Broadcast) dürfen im Bereich liegen. Als DNS für die Clients die GREEN-IP von IPFire eintragen (IPFire betreibt einen DNS-Proxy)
+
+### Phase 4: Anmelden und Prüfen
+
+1. Browser öffnen: **`https://<GREEN-IP>:444`** (z. B. `https://192.168.10.1:444`), Zertifikatswarnung akzeptieren, Login mit Benutzer **`admin`** + Phase-2-Passwort
+2. **Wichtig:** Der PC, von dem man sich einloggt, muss sich im **GREEN-Netz** befinden (gleicher Switch wie GREEN bzw. im Labor eine Test-IP aus `192.168.10.0/24` mit Gateway `192.168.10.1` vergeben) — sonst ist die Web-UI nicht erreichbar, das ist kein Fehler
+3. Im Web-UI: `System → Core Update` auf „keine Updates verfügbar“ prüfen, unter **Backup** ein erstes Backup anlegen/herunterladen, danach die FritzBox hinter GREEN nur noch als WLAN-/DECT-Gerät betreiben (eigenen DHCP in der FritzBox aus)
+
+Offizielle Vertiefung: [Step 3 – Run the installer](https://www.ipfire.org/docs/installation/step3) · [Step 4 – Initial setup](https://www.ipfire.org/docs/installation/step4) · [Step 5 – Network Setup](https://www.ipfire.org/docs/installation/step5)
+
+---
+
+## Zweite LAN-Schnittstelle in Proxmox (GUI) — warum sie nötig ist und wie man sie anlegt
+
+### Warum überhaupt eine zweite Schnittstelle?
+
+Eine Firewall braucht **zwei getrennte Netzwerke**: außen RED (zum Modem/Internet) und innen GREEN (zum Heimnetz/Switch). Pro physischem Netzwerkpfad braucht der Host eine eigene Bridge. Ein Host mit nur einer Kabel-NIC kann deshalb nur das Labor (beide VM-NICs auf einer Bridge) betreiben — produktiv braucht es eine **zweite physische NIC** (PCIe, M.2 oder USB-Ethernet, z. B. USB 3.0 mit AX88179/RTL8153-Chipsatz). Die im Host vorhandene WLAN-Karte ist dafür ungeeignet.
+
+### Automatisch (Standardweg dieses Scripts)
+
+Der Einzeiler erkennt eine freie zweite Kabel-NIC selbst und legt die Bridge an — in der GUI ist dann nichts zu tun (s. Abschnitt „Netzwerk: so viel wie möglich wird abgenommen“ weiter oben). Manuell anlegen muss man nur, wenn `AUTO_CREATE_LAN_BRIDGE=0` gesetzt war oder man die Bridge aus anderen Gründen selbst definieren will (z. B. VLAN-Trunk).
+
+### Manuell über die Proxmox-Oberfläche
+
+1. **Zweite NIC einstecken/einbauen** und Netzwerkkabel **noch nicht** am Modem einstecken (für die Einrichtung ist kein Link nötig). In der Proxmox-UI: **Host auswählen → „Netzwerk“** (Network). Die neue Karte erscheint in der Liste (z. B. `enp2s0`), die vorhandene Management-Karte (`enp1s0`, in `vmbr0`) bleibt unverändert
+2. Oberhalb der Liste auf **„Erstellen“ (Create) → „Linux Bridge“** klicken
+3. Im Dialog ausfüllen:
+   - **Name:** `vmbr1`
+   - **Bridge Ports:** die neue NIC auswählen (z. B. `enp2s0`) — nur diese eine, **keine** IP-Adresse/CIDR und **kein** Gateway eintragen (die Bridge ist reiner Port für die VM, IPFire auf RED/GREEN vergibt die Adressen)
+   - **VLAN-aware:** nur aktivieren, wenn am anderen Ende ein VLAN-Trunk (managed Switch) existiert; im Normalfall aus lassen
+   - **STP / Bridge FD:** Standardwerte übernehmen (STP aus ist für eine dedizierte VM-Bridge üblich)
+4. **„Erstellen/Ausführen“** bestätigen — die Bridge erscheint als *pending*; oben rechts auf **„Konfiguration anwenden“ (Apply Configuration)** klicken. Proxmox schreibt die Bridge persistent in `/etc/network/interfaces`, aktiviert sie live und verifiziert sie. Eine neue Bridge an einer ungenutzten NIC stört den laufenden Betrieb (Management auf `vmbr0`) nicht
+5. **VM-NIC zuordnen:** Die Installer-VM hat bereits `net0` (RED) und `net1` (GREEN). Falls man eine NIC später manuell ergänzen will: VM **zuerst herunterfahren**, dann **VM → Hardware → Hinzufügen → Netzwerkgerät**: Bridge = `vmbr1`, Modell = `VirtIO (paravirtualisiert)`, VLAN-Tag nur bei Trunk. OS-seitig erkennt IPFire die neue Karte erst nach einem Neustart der VM bzw. nach erneutem Durchlaufen des Netzwerk-Setup (`setup` auf der IPFire-Konsole)
+
+### Verkabelung & Produktiv-Umbau (am Beispiel ProxSmartHome)
+
+Ausgangslage dort: `enp1s0`/`vmbr0` ist heute LAN **und** Proxmox-Management (`10.120.1.11/24`). Die neue zweite NIC wird deshalb die **WAN**-Seite:
+
+```
+ONT / Modem (Bridge-Mode) ──Kabel──▶ NIC2 (neu) ── vmbr1 ──▶ VM net0 = RED
+LAN-Switch ◀──Kabel── NIC1 enp1s0 ── vmbr0 ────────────────▶ VM net1 = GREEN
+                              (Proxmox-Management + Heimnetz)
+```
+
+Reihenfolge (lockout-sicher, erst testen, dann schalten):
+
+1. Zweite NIC einbauen/einstecken, Kabel vom Modem (Bridge-Mode) an diese NIC — **noch nichts umstecken**
+2. VM `ipfire` in der GUI **herunterfahren** (Shutdown), dann Einzeiler mit vertauschten Bridges erneut laufen lassen — er legt `vmbr1` an und verdrahtet die VM um:
+
+   ```bash
+   WAN_BRIDGE=vmbr1 LAN_BRIDGE=vmbr0 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IP-Fire-Wall-Server/main/install/ipfire.sh)"
+   ```
+
+3. VM wieder starten; ist RED/GREEN im Wizard vertauscht worden, Zuordnung per MAC (Phase 3) korrigieren oder Kabel tauschen
+4. Test: ein Gerät mit statischer IP aus dem GREEN-Subnetz (z. B. `192.168.10.50/24`, Gateway/DNS = `192.168.10.1`) an den LAN-Switch hängen → IPFire-Web-UI `:444` und Internet müssen laufen
+5. **Erst danach** die Proxmox-Management-IP von `vmbr0` in das neue GREEN-Subnetz umziehen (z. B. `192.168.10.11/24`, Gateway `192.168.10.1`) — im GUI-Dialog des Host-Netzwerks (**Netzwerk → vmbr0 → Bearbeiten**) und mit **Apply Configuration** übernehmen, idealerweise mit offener Proxmox-Konsole als Rückfallebene. Bis dahin bleibt Proxmox über die alte `10.120.1.11` erreichbar, solange das alte Netz am Switch hängt
+6. FritzBox hinter den LAN-Switch hängen und zu WLAN-/Telefon-Gerät degradieren (eigenen DHCP der FritzBox aus, IPFire-DHCP auf GREEN ist dann die einzige Adressvergabe)
+
+Alternativ (klassische Standard-Topologie, wenn das Modem an der ersten NIC hängt): `vmbr0` = WAN-Bridge (ohne Management-IP, nur ans Modem), `vmbr1` = LAN-Bridge an der zweiten NIC, Management über eine dritte NIC oder ein Management-VLAN — dann einfach den Einzeiler mit den Standardwerten (`WAN_BRIDGE=vmbr0 LAN_BRIDGE=vmbr1`) laufen lassen. **Das Proxmox-Management darf niemals auf der RED/WAN-Bridge landen.**
+
+Initiale Zwischenlösung ohne Umbau (Testbetrieb): FritzBox bleibt am Netz, ihr LAN-Port geht an RED der Labor-VM (beide VM-NICs auf `vmbr0`, RED per DHCP) — damit kann man Web-UI, Regeln und Updates schon komplett durchspielen, bevor irgendetwas umverkabelt wird.
 
 ## Erwartete Ausgabe (Kurzform)
 
