@@ -1,0 +1,131 @@
+# IPFire auf Proxmox (VM-Installer)
+
+Erstellt per Einzeiler eine bootfertige [IPFire](https://www.ipfire.org/)-Firewall-VM auf einem Proxmox VE Host – im Stil der Proxmox VE Community Scripts.
+
+**Warum VM statt LXC?** IPFire ist ein eigenes Firewall-Betriebssystem (kein Debian-Paket) und lässt sich nicht in einen LXC-Container installieren. Deshalb legt das Script eine VM mit zwei Netzwerkkarten an (WAN + LAN). Die Web-UI (Port 444) bringt IPFire selbst mit – es gibt kein separates App-Frontend und keinen Cloud-Zwang; nach dem ISO-Download läuft alles lokal.
+
+## Einzeiler
+
+Auf dem **Proxmox-Host als root** ausführen:
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IPFire-Proxmox/main/install/ipfire.sh)"
+```
+
+Erst nur schauen, was passieren würde (ändert nichts am Host):
+
+```bash
+DRY_RUN=1 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IPFire-Proxmox/main/install/ipfire.sh)"
+```
+
+## Voraussetzungen
+
+- Proxmox VE Host, Ausführung als `root`
+- **Zwei getrennte Netzwerke:** eine WAN-Bridge (z. B. `vmbr0` an der Modem-NIC) und eine LAN-Bridge (z. B. `vmbr1` an einer zweiten physischen NIC oder per VLAN-Trunk). Fehlt die LAN-Bridge, bricht das Script mit Anleitung ab.
+- Storage `local-lvm` (Thin-Pool) vorhanden – nie die Host-Root-Platte
+- Internetzugang des Hosts für den einmaligen ISO-Download von ipfire.org
+
+### Netzwerk einrichten (falls `vmbr1` fehlt)
+
+In der Proxmox-UI: **Node → Network → Create → Linux Bridge**, Name `vmbr1`, Bridge-Port = die zweite physische NIC (z. B. `enp3s0`), *keine* IP-Adresse vergeben, VLAN-aware aktivieren, wenn das LAN per Trunk/VLANs kommt. Das Proxmox-Management bleibt auf dem LAN – niemals auf der WAN-Bridge.
+
+Reiner Labortest ohne zweite NIC: `LAB_SINGLE_BRIDGE=1` setzt WAN+LAN auf dieselbe Bridge. **Nicht produktiv verwenden.**
+
+## Was das Script tut
+
+1. Prüft root, `qm`/`pvesh`/`curl`, Storage `local-lvm` und beide Bridges
+2. Ermittelt die **nächste freie VM-ID** (oder findet eine vorhandene VM namens `ipfire` – der Einzeiler ist idempotent und erstellt nichts doppelt)
+3. Lädt die aktuelle IPFire-x86_64-ISO von ipfire.org (falls noch nicht vorhanden) nach `/var/lib/vz/template/iso/`
+4. Erstellt die VM: **2 vCPU, 4096 MB RAM, 16 GB Disk** auf `local-lvm`, `net0` = WAN-Bridge, `net1` = LAN-Bridge, ISO als CD-ROM, Bootreihenfolge CD zuerst, **`onboot: 1`** (reboot-sicher)
+5. Startet die VM und verifiziert: läuft, `net0`/`net1` korrekt verdrahtet, `onboot` aktiv, ISO vorhanden
+
+### Konfiguration per Umgebung (alles optional)
+
+| Variable | Default | Bedeutung |
+|---|---|---|
+| `VMID` | nächste freie ID | leer lassen = automatisch; belegte ID wird abgelehnt |
+| `CORES` / `MEMORY` / `DISK` | `2` / `4096` / `16` | vCPU / RAM (MB) / Disk (GB) |
+| `STORAGE` | `local-lvm` | Thin-Pool für die VM-Disk |
+| `WAN_BRIDGE` / `LAN_BRIDGE` | `vmbr0` / `vmbr1` | Bridges für net0 (RED) / net1 (GREEN) |
+| `LAB_SINGLE_BRIDGE` | `0` | `1` = Labor-Modus, beide NICs auf `WAN_BRIDGE` |
+| `VM_HOSTNAME` | `ipfire` | VM-Name in Proxmox |
+| `ISO_URL` | automatisch | feste ISO-URL statt auto-ermittelter Version |
+| `DRY_RUN` | `0` | `1` = nur anzeigen, nichts ändern |
+
+Beispiel:
+
+```bash
+LAN_BRIDGE=vmbr2 MEMORY=8192 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IPFire-Proxmox/main/install/ipfire.sh)"
+```
+
+## Nach der Installation: Setup-Wizard (einmalig, ~5 Min.)
+
+Das Script kann den IPFire-Setup-Assistenten nicht ersetzen – Passwörter und Zonen vergibt man einmalig interaktiv:
+
+1. Proxmox-UI → VM `ipfire` → **Konsole** öffnen, VM bootet vom ISO
+2. Wizard durchklicken: Hostname, Domain, `root`- und `admin`-Passwort, Zeitzone
+3. **Netzwerk-Zonen zuordnen:** `net0` (Bridge `vmbr0`) = **RED/WAN**, `net1` (Bridge `vmbr1`) = **GREEN/LAN** – anhand der angezeigten Schnittstellen/MACs prüfen, welcher Port am Modem bzw. am Switch hängt
+4. LAN-IP vergeben, z. B. `192.168.10.1/24` (darf nicht mit dem bestehenden Netz kollidieren)
+5. Danach die ISO-Einbindung entfernen und Bootreihenfolge auf Disk stellen (Proxmox-UI → VM → Hardware/Options) – oder einfach so lassen, IPFire bootet nach der Installation von der Disk
+
+Web-UI danach: **`https://<LAN-IP>:444`** (Benutzer `admin`). Dort u. a. DHCP im GREEN-Netz aktivieren und die FritzBox/zweitgerät als WLAN-/DECT-Gerät hinter IPFire betreiben, falls IPFire der Hauptrouter wird.
+
+## Erwartete Ausgabe (Kurzform)
+
+```
+==> Naechste freie VM-ID: 120
+==> IPFire-ISO: https://downloads.ipfire.org/releases/ipfire-2.x/.../ipfire-...-x86_64.iso
+==> Erstelle VM 120 (ipfire): 2 vCPU, 4096 MB RAM, 16 GB auf local-lvm …
+==> Starte VM 120 …
+==> Verifikation ok: VM laeuft, WAN/LAN korrekt verdrahtet, onboot aktiv.
+╭────────────────────────────────────────────────────────────────╮
+│ IPFire-VM bereit: VMID 120 (ipfire)                            │
+│ ... (Naechste Schritte: Konsole, Wizard, https://<LAN-IP>:444) │
+╰────────────────────────────────────────────────────────────────╯
+```
+
+## Update
+
+IPFire-Updates laufen **in der IPFire-Web-UI** (`System → Core Update`), nicht über dieses Script. Ein erneuter Einzeiler-Lauf ist unschädlich (idempotent, findet die VM) und stellt nur `onboot` sicher – für Updates aber nicht nötig.
+
+## Deinstallieren
+
+Achtung: Ist IPFire der Hauptrouter, ist das Netz ohne sie weg. Nur mit Ersatz-Router ausführen.
+
+```bash
+qm stop <VMID>            # VM-ID aus der Ausgabe bzw. qm list
+qm destroy <VMID>
+rm /var/lib/vz/template/iso/ipfire-*-x86_64.iso   # optional
+```
+
+## Debugging
+
+Bei Fehlern gibt das Script die **komplette Fehlerkette** aus (Exit-Code, Zeile, letzte 40 Log-Zeilen aus `/tmp/ipfire-install.log`) und nie nur die letzte Zeile. Volle Spur:
+
+```bash
+bash -x install/ipfire.sh        # oder den Einzeiler mit bash -x davor
+```
+
+Offline testen (Mocks für `qm`/`pvesh`/, Dry-Run, Fehlfall fehlende LAN-Bridge):
+
+```bash
+./harness/run.sh
+```
+
+## Teststatus
+
+- [x] `bash -n` + ShellCheck (`install/ipfire.sh`)
+- [x] Dry-Run (erzeugt korrekten `qm create` mit WAN/LAN-Bridges, ISO, onboot)
+- [x] Mock-Lauf gegen simulierten Proxmox-Host inkl. Idempotenz (2. Lauf erstellt keine zweite VM) und Abbruch bei fehlender LAN-Bridge
+- [ ] **Live-Lauf auf einem echten Proxmox-Host – offen.** Erfordert die Klärung der zweiten Bridge/NIC auf dem Zielhost und den Setup-Wizard in der Konsole; danach Reboot-Test (VM-Host-Reboot → IPFire startet per `onboot`, Web-UI auf `:444` wieder erreichbar).
+
+## Projektstruktur
+
+```
+IPFire-Proxmox/
+├── install/ipfire.sh     # der Einzeiler-Installer (VM via qm)
+├── harness/run.sh        # Mock-/Dry-Run-Tests ohne Proxmox-Host
+└── README.md
+```
+
+Kein eigener App-Code/systemd-Service: IPFire ist das Betriebssystem der VM und bringt Web-UI, Firewall, IPS, DHCP, VPN und Updates selbst mit. Reboot-Sicherheit stellt `onboot: 1` an der VM her.
