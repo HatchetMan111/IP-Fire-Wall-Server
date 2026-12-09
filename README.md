@@ -23,20 +23,24 @@ DRY_RUN=1 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111
 ## Voraussetzungen
 
 - Proxmox VE Host, Ausführung als `root`
-- **Zwei getrennte Netzwerke:** eine WAN-Bridge (z. B. `vmbr0` an der Modem-NIC) und eine LAN-Bridge (z. B. `vmbr1` an einer zweiten physischen NIC oder per VLAN-Trunk). Fehlt die LAN-Bridge, bricht das Script mit Anleitung ab.
+- Eine WAN-Bridge (z. B. `vmbr0` an der Modem-/Management-NIC) muss existieren. Alles Weitere rund um die LAN-Bridge übernimmt das Script selbst (s. nächster Abschnitt) – **keine Handarbeit in der Proxmox-UI nötig**.
 - Storage `local-lvm` (Thin-Pool) vorhanden – nie die Host-Root-Platte
 - Internetzugang des Hosts für den einmaligen ISO-Download von ipfire.org
 
-### Netzwerk einrichten (falls `vmbr1` fehlt)
+### Netzwerk: so viel wie möglich wird abgenommen
 
-In der Proxmox-UI: **Node → Network → Create → Linux Bridge**, Name `vmbr1`, Bridge-Port = die zweite physische NIC (z. B. `enp3s0`), *keine* IP-Adresse vergeben, VLAN-aware aktivieren, wenn das LAN per Trunk/VLANs kommt. Das Proxmox-Management bleibt auf dem LAN – niemals auf der WAN-Bridge.
+Fehlt die LAN-Bridge (Default `vmbr1`), arbeitet das Script automatisch in dieser Reihenfolge:
 
-Reiner Labortest ohne zweite NIC: `LAB_SINGLE_BRIDGE=1` setzt WAN+LAN auf dieselbe Bridge. **Nicht produktiv verwenden.**
+1. **Freie 2. Kabel-NIC erkennen & Bridge selbst anlegen:** Das Script sucht eine physische Kabel-NIC, die in keiner Bridge hängt und keine IP trägt, legt dafür `vmbr1` persistent in `/etc/network/interfaces` an (vorher Backup als `interfaces.bak.<Zeitstempel>`, Management-Bridge wird nicht angefasst), aktiviert sie live (`ifreload -a`) und verifiziert sie. Das gilt auch für eine eingesteckte USB-Ethernet-NIC.
+2. **Single-Bridge-Labor als Fallback:** Gibt es keine 2. NIC (Single-NIC-Host), bricht das Script **nicht** ab, sondern startet die Test-VM mit beiden NICs auf `vmbr0` – deutlich als Labor markiert, **nicht produktiv**. Sobald eine 2. NIC eingesteckt ist, stellt ein erneuter Einzeiler-Lauf Bridge *und* VM-Verdrahtung automatisch richtig (VM wird dafür gestoppt umverdrahtet; läuft sie noch, gibt es eine klare Anweisung `qm stop` + Re-Run).
+3. Nur mit `AUTO_CREATE_LAN_BRIDGE=0` **und** `SINGLE_BRIDGE_FALLBACK=0` bricht das Script bei fehlender LAN-Bridge ab (strenger Modus).
+
+Für den Produktivbetrieb bleibt die Empfehlung: zweite NIC (oder USB-NIC) am Host, dann Einzeiler einfach erneut ausführen – den Rest erledigt das Script. Das Proxmox-Management bleibt immer auf der WAN-/Management-Bridge, niemals im IPFire-WAN.
 
 ## Was das Script tut
 
-1. Prüft root, `qm`/`pvesh`/`curl`, Storage `local-lvm` und beide Bridges
-2. Ermittelt die **nächste freie VM-ID** (oder findet eine vorhandene VM namens `ipfire` – der Einzeiler ist idempotent und erstellt nichts doppelt)
+1. Prüft root, `qm`/`pvesh`/`curl`, Storage `local-lvm` und die WAN-Bridge; fehlt die LAN-Bridge, legt er sie bei freier 2. Kabel-NIC selbst an (s. „Netzwerk“ oben) oder fällt auf das Single-Bridge-Labor zurück
+2. Ermittelt die **nächste freie VM-ID** (oder findet eine vorhandene VM namens `ipfire` – der Einzeiler ist idempotent und erstellt nichts doppelt; eine vorhandene VM wird bei Bedarf automatisch auf die korrekten Bridges umverdrahtet)
 3. Lädt die aktuelle IPFire-x86_64-ISO von ipfire.org (falls noch nicht vorhanden) nach `/var/lib/vz/template/iso/`
 4. Erstellt die VM: **2 vCPU, 4096 MB RAM, 16 GB Disk** auf `local-lvm`, `net0` = WAN-Bridge, `net1` = LAN-Bridge, ISO als CD-ROM, Bootreihenfolge CD zuerst, **`onboot: 1`** (reboot-sicher)
 5. Startet die VM und verifiziert: läuft, `net0`/`net1` korrekt verdrahtet, `onboot` aktiv, ISO vorhanden
@@ -49,7 +53,9 @@ Reiner Labortest ohne zweite NIC: `LAB_SINGLE_BRIDGE=1` setzt WAN+LAN auf diesel
 | `CORES` / `MEMORY` / `DISK` | `2` / `4096` / `16` | vCPU / RAM (MB) / Disk (GB) |
 | `STORAGE` | `local-lvm` | Thin-Pool für die VM-Disk |
 | `WAN_BRIDGE` / `LAN_BRIDGE` | `vmbr0` / `vmbr1` | Bridges für net0 (RED) / net1 (GREEN) |
-| `LAB_SINGLE_BRIDGE` | `0` | `1` = Labor-Modus, beide NICs auf `WAN_BRIDGE` |
+| `LAB_SINGLE_BRIDGE` | `0` | `1` = Labor-Modus erzwingen, beide NICs auf `WAN_BRIDGE` |
+| `AUTO_CREATE_LAN_BRIDGE` | `1` | `1` = freie 2. Kabel-NIC erkennen und LAN-Bridge automatisch anlegen |
+| `SINGLE_BRIDGE_FALLBACK` | `1` | `1` = ohne 2. NIC als Single-Bridge-Labor starten statt abzubrechen |
 | `VM_HOSTNAME` | `ipfire` | VM-Name in Proxmox |
 | `ISO_URL` | automatisch | feste ISO-URL statt auto-ermittelter Version |
 | `DRY_RUN` | `0` | `1` = nur anzeigen, nichts ändern |
@@ -118,7 +124,11 @@ Offline testen (Mocks für `qm`/`pvesh`/`pvesm`/`ip`/`curl`, Dry-Run, Fehlfall f
 
 - [x] `bash -n` + ShellCheck (`install/ipfire.sh`)
 - [x] Dry-Run (erzeugt korrekten `qm create` mit WAN/LAN-Bridges, ISO, onboot)
-- [x] Mock-Lauf gegen simulierten Proxmox-Host inkl. Idempotenz (2. Lauf erstellt keine zweite VM) und Abbruch bei fehlender LAN-Bridge
+- [x] Mock-Lauf gegen simulierten Proxmox-Host inkl. Idempotenz (2. Lauf erstellt keine zweite VM)
+- [x] Szenario Single-NIC-Host: kein Abbruch, Auto-Fallback aufs Single-Bridge-Labor, interfaces-Datei unberührt
+- [x] Szenario freie 2. NIC: LAN-Bridge wird automatisch angelegt (Stanza + Backup + `ifreload`), VM korrekt verdrahtet
+- [x] Szenario Upgrade: Labor-VM wird beim Re-Run automatisch auf die echte LAN-Bridge umverdrahtet
+- [x] Strenger Modus (`AUTO_CREATE_LAN_BRIDGE=0`, `SINGLE_BRIDGE_FALLBACK=0`): Abbruch mit erklärenden Optionen
 - [ ] **Live-Lauf auf einem echten Proxmox-Host – offen.** Erfordert die Klärung der zweiten Bridge/NIC auf dem Zielhost und den Setup-Wizard in der Konsole; danach Reboot-Test (VM-Host-Reboot → IPFire startet per `onboot`, Web-UI auf `:444` wieder erreichbar).
 
 ## Lizenz & Rechtliches

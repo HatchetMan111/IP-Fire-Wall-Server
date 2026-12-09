@@ -28,6 +28,10 @@ STORAGE="${STORAGE:-local-lvm}"             # Thin-Pool, nie die Host-Root-Platt
 WAN_BRIDGE="${WAN_BRIDGE:-vmbr0}"           # Bridge an der Modem-/WAN-NIC
 LAN_BRIDGE="${LAN_BRIDGE:-vmbr1}"           # Bridge an der LAN-NIC (2. physische NIC oder VLAN-Trunk)
 LAB_SINGLE_BRIDGE="${LAB_SINGLE_BRIDGE:-0}" # 1 = WAN+LAN testweise auf dieselbe Bridge (NUR Labor!)
+AUTO_CREATE_LAN_BRIDGE="${AUTO_CREATE_LAN_BRIDGE:-1}"   # 1 = freie 2. Kabel-NIC erkennen und LAN-Bridge selbst anlegen
+SINGLE_BRIDGE_FALLBACK="${SINGLE_BRIDGE_FALLBACK:-1}"   # 1 = ohne 2. NIC als Single-Bridge-Labor starten statt abbrechen
+NET_INTERFACES_FILE="${NET_INTERFACES_FILE:-/etc/network/interfaces}"
+SYS_CLASS_NET="${SYS_CLASS_NET:-/sys/class/net}"
 ISO_DIR="${ISO_DIR:-/var/lib/vz/template/iso}"
 ISO_URL="${ISO_URL:-}"                      # leer = neueste x86_64-ISO von ipfire.org ermitteln
 IPFIRE_DOWNLOAD_PAGE="${IPFIRE_DOWNLOAD_PAGE:-https://www.ipfire.org/download}"
@@ -91,20 +95,101 @@ if [ "$DRY_RUN" != "1" ]; then
 fi
 
 # Bridges pruefen: Ohne getrennte WAN-/LAN-Bridge keine Firewall-VM.
+# Dem User wird moeglichst alles abgenommen: fehlt die LAN-Bridge, erkennt
+# das Script eine freie 2. Kabel-NIC und legt die Bridge selbst an
+# (persistent in der interfaces-Datei, mit Backup). Gibt es keine 2. NIC
+# (z. B. Single-NIC-Host), faellt es auf ein Single-Bridge-Labor zurueck,
+# statt abzubrechen — sobald eine 2. NIC da ist (auch USB-NIC), stellt ein
+# erneuter Lauf die Verdrahtung automatisch richtig.
 bridge_ok() { [ "$DRY_RUN" = "1" ] || ip link show "$1" >/dev/null 2>&1; }
+
+find_free_wired_nic() {
+  [ -d "$SYS_CLASS_NET" ] || return 1
+  local d name
+  for d in "$SYS_CLASS_NET"/enp* "$SYS_CLASS_NET"/ens* "$SYS_CLASS_NET"/eno* "$SYS_CLASS_NET"/eth*; do
+    [ -e "$d" ] || continue
+    name="$(basename "$d")"
+    [ -e "$d/device" ] || continue                    # physische Hardware, kein veth/tap/bridge
+    [ ! -e "$d/master" ] || continue                  # nicht schon in einer Bridge
+    [ ! -e "$SYS_CLASS_NET/$WAN_BRIDGE/brif/$name" ] || continue
+    if [ "$DRY_RUN" != "1" ] && ip -4 addr show dev "$name" 2>/dev/null | grep -q "inet "; then
+      continue                                        # traegt schon eine IP (Management o. ae.) — Finger weg
+    fi
+    printf '%s\n' "$name"
+    return 0
+  done
+  return 1
+}
+
+create_lan_bridge() { # $1 = freie NIC, $LAN_BRIDGE wird persistent angelegt + live aktiviert
+  local nic="$1" bak
+  bak="${NET_INTERFACES_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] cp -a %s %s\n[dry-run] Bridge-Stanza fuer %s mit Port %s an %s anhaengen\n' \
+      "$NET_INTERFACES_FILE" "$bak" "$LAN_BRIDGE" "$nic" "$NET_INTERFACES_FILE" | tee -a "$LOG"
+    return 0
+  fi
+  cp -a "$NET_INTERFACES_FILE" "$bak"
+  msg "Backup der interfaces-Datei: $bak"
+  if ! grep -q "^iface $LAN_BRIDGE " "$NET_INTERFACES_FILE"; then
+    cat >> "$NET_INTERFACES_FILE" <<EOF
+
+auto $LAN_BRIDGE
+iface $LAN_BRIDGE inet manual
+    bridge-ports $nic
+    bridge-stp off
+    bridge-fd 0
+EOF
+    msg "Bridge-Stanza fuer $LAN_BRIDGE (Port $nic) in $NET_INTERFACES_FILE eingetragen."
+  fi
+  if command -v ifreload >/dev/null 2>&1; then
+    run_cmd ifreload -a
+  else
+    run_cmd ifup "$LAN_BRIDGE"
+  fi
+  local _try
+  for _try in $(seq 1 10); do
+    bridge_ok "$LAN_BRIDGE" && return 0
+    sleep 1
+  done
+  err "Bridge $LAN_BRIDGE nach Aktivierung nicht sichtbar (Backup: $bak)."
+  return 1
+}
+
 if ! bridge_ok "$WAN_BRIDGE"; then
   err "WAN-Bridge '$WAN_BRIDGE' existiert nicht (ip link show $WAN_BRIDGE)."
   err "Anleitung: 2. physische NIC anlegen oder VLAN-Trunk nutzen, s. README."
   exit 1
 fi
+
+LAN_BRIDGE_MODE="existing"
 if ! bridge_ok "$LAN_BRIDGE"; then
-  if [ "$LAB_SINGLE_BRIDGE" = "1" ]; then
-    warn "LAN-Bridge '$LAN_BRIDGE' fehlt — Labor-Modus: WAN+LAN beide auf '$WAN_BRIDGE'. NICHT produktiv nutzen!"
+  FREE_NIC=""
+  if [ "$AUTO_CREATE_LAN_BRIDGE" = "1" ]; then
+    FREE_NIC="$(find_free_wired_nic || true)"
+  fi
+  if [ -n "$FREE_NIC" ]; then
+    msg "Freie 2. Kabel-NIC erkannt: $FREE_NIC — lege LAN-Bridge '$LAN_BRIDGE' automatisch an ..."
+    if create_lan_bridge "$FREE_NIC"; then
+      LAN_BRIDGE_MODE="auto-created"
+      msg "LAN-Bridge '$LAN_BRIDGE' automatisch angelegt (Port $FREE_NIC)."
+    else
+      warn "Automatische Bridge-Anlage fehlgeschlagen — versuche Fallback unten."
+    fi
+  fi
+fi
+
+if ! bridge_ok "$LAN_BRIDGE"; then
+  if [ "$LAB_SINGLE_BRIDGE" = "1" ] || [ "$SINGLE_BRIDGE_FALLBACK" = "1" ]; then
+    warn "Keine getrennte LAN-Bridge und keine freie 2. Kabel-NIC gefunden."
+    warn "Single-Bridge-Labor: WAN+LAN beide auf '$WAN_BRIDGE' (NICHT produktiv)."
+    warn "Fuer den Produktivbetrieb: 2. NIC/USB-NIC einstecken, dann diesen Einzeiler erneut laufen lassen — Bridge und Verdrahtung werden automatisch korrigiert."
     LAN_BRIDGE="$WAN_BRIDGE"
+    LAN_BRIDGE_MODE="single-bridge-fallback"
   else
-    err "LAN-Bridge '$LAN_BRIDGE' existiert nicht."
-    err "Bitte entweder eine 2. physische NIC als $LAN_BRIDGE anlegen, LAN_BRIDGE=<bestehende Bridge> setzen,"
-    err "oder fuer einen reinen Labortest LAB_SINGLE_BRIDGE=1 setzen. Details im README, Abschnitt 'Netzwerk'."
+    err "LAN-Bridge '$LAN_BRIDGE' existiert nicht und keine freie 2. Karte gefunden."
+    err "Optionen: LAN_BRIDGE=<bestehende Bridge> setzen, AUTO_CREATE_LAN_BRIDGE=1 (Default) mit freier 2. NIC,"
+    err "SINGLE_BRIDGE_FALLBACK=1 fuer ein Single-Bridge-Labor, oder LAB_SINGLE_BRIDGE=1. Details im README, Abschnitt 'Netzwerk'."
     exit 1
   fi
 fi
@@ -161,9 +246,27 @@ else
 fi
 
 # ------------------- VM erstellen / aktualisieren --------------------------
+EXPECT_WAN_BRIDGE="$WAN_BRIDGE"
+EXPECT_LAN_BRIDGE="$LAN_BRIDGE"
 if [ "$VM_EXISTS" = "1" ]; then
-  warn "VM $VMID ($VM_HOSTNAME) existiert bereits — keine Neuerstellung, stelle nur onboot sicher."
+  warn "VM $VMID ($VM_HOSTNAME) existiert bereits — keine Neuerstellung."
   run_cmd qm set "$VMID" --onboot 1
+  # Verdrahtung an den Ist-Zustand angleichen (z. B. nach nachgeruesteter 2. NIC):
+  if [ "$DRY_RUN" != "1" ]; then
+    CUR_NET0="$(qm config "$VMID" 2>/dev/null | sed -n 's/^net0:.*bridge=\([^, ]*\).*/\1/p')"
+    CUR_NET1="$(qm config "$VMID" 2>/dev/null | sed -n 's/^net1:.*bridge=\([^, ]*\).*/\1/p')"
+    if [ "$CUR_NET0" != "$WAN_BRIDGE" ] || [ "$CUR_NET1" != "$LAN_BRIDGE" ]; then
+      if qm status "$VMID" 2>/dev/null | grep -q "status: running"; then
+        warn "VM laeuft noch mit alter Verdrahtung (net0=$CUR_NET0 net1=$CUR_NET1, Ziel: $WAN_BRIDGE/$LAN_BRIDGE)."
+        warn "Nach 'qm stop $VMID' und erneutem Einzeiler-Lauf wird sie automatisch umverdrahtet."
+        EXPECT_WAN_BRIDGE="${CUR_NET0:-$WAN_BRIDGE}"
+        EXPECT_LAN_BRIDGE="${CUR_NET1:-$LAN_BRIDGE}"
+      else
+        msg "Verdrahtung wird korrigiert: net0=$WAN_BRIDGE net1=$LAN_BRIDGE ..."
+        run_cmd qm set "$VMID" --net0 "virtio,bridge=${WAN_BRIDGE}" --net1 "virtio,bridge=${LAN_BRIDGE}"
+      fi
+    fi
+  fi
 else
   msg "Erstelle VM $VMID ($VM_HOSTNAME): ${CORES} vCPU, ${MEMORY} MB RAM, ${DISK} GB auf $STORAGE …"
   run_cmd qm create "$VMID" \
@@ -196,10 +299,10 @@ if [ "$DRY_RUN" = "1" ]; then
 else
   qm status "$VMID" 2>/dev/null | grep -q "status: running" \
     || { err "Verifikation fehlgeschlagen: VM $VMID laeuft nicht."; exit 1; }
-  qm config "$VMID" 2>/dev/null | grep -q "^net0:.*bridge=${WAN_BRIDGE}" \
-    || { err "Verifikation fehlgeschlagen: net0 (WAN=${WAN_BRIDGE}) fehlt in der VM-Konfig."; qm config "$VMID"; exit 1; }
-  qm config "$VMID" 2>/dev/null | grep -q "^net1:.*bridge=${LAN_BRIDGE}" \
-    || { err "Verifikation fehlgeschlagen: net1 (LAN=${LAN_BRIDGE}) fehlt in der VM-Konfig."; qm config "$VMID"; exit 1; }
+  qm config "$VMID" 2>/dev/null | grep -q "^net0:.*bridge=${EXPECT_WAN_BRIDGE}" \
+    || { err "Verifikation fehlgeschlagen: net0 (WAN=${EXPECT_WAN_BRIDGE}) fehlt in der VM-Konfig."; qm config "$VMID"; exit 1; }
+  qm config "$VMID" 2>/dev/null | grep -q "^net1:.*bridge=${EXPECT_LAN_BRIDGE}" \
+    || { err "Verifikation fehlgeschlagen: net1 (LAN=${EXPECT_LAN_BRIDGE}) fehlt in der VM-Konfig."; qm config "$VMID"; exit 1; }
   qm config "$VMID" 2>/dev/null | grep -q "^onboot: 1" \
     || { err "Verifikation fehlgeschlagen: onboot ist nicht aktiv."; exit 1; }
   [ -s "$ISO_PATH" ] || { err "Verifikation fehlgeschlagen: ISO $ISO_PATH fehlt."; exit 1; }
@@ -207,15 +310,29 @@ else
 fi
 
 # ------------------- Abschluss ------------------------------------------------
+# Vorschlags-LAN-IP: darf nicht im Management-/WAN-Subnetz des Hosts liegen.
+SUGGESTED_LAN_IP="192.168.10.1"
+if [ "$DRY_RUN" != "1" ]; then
+  HOST_SUBNET="$(ip -4 addr show dev "$WAN_BRIDGE" 2>/dev/null | sed -n 's/.*inet \([0-9]*\.[0-9]*\.[0-9]*\)\..*/\1/p' | head -n 1)"
+  [ "$HOST_SUBNET" = "192.168.10" ] && SUGGESTED_LAN_IP="192.168.11.1"
+  [ "$HOST_SUBNET" = "192.168.11" ] && SUGGESTED_LAN_IP="192.168.10.1"
+fi
+
+LAN_MODE_LINE="LAN-Bridge: $LAN_BRIDGE ($LAN_BRIDGE_MODE)"
+case "$LAN_BRIDGE_MODE" in
+  auto-created)          LAN_MODE_LINE="$LAN_MODE_LINE - automatisch angelegt" ;;
+  single-bridge-fallback) LAN_MODE_LINE="$LAN_MODE_LINE - LABOR, nicht produktiv!" ;;
+esac
+
 box \
   "IPFire-VM bereit: VMID $VMID ($VM_HOSTNAME)" \
-  "WAN-Bridge: $WAN_BRIDGE  |  LAN-Bridge: $LAN_BRIDGE" \
+  "WAN-Bridge: $WAN_BRIDGE  |  $LAN_MODE_LINE" \
   "" \
   "Naechster Schritt (einmalig, ~5 Min.):" \
   "  1) Proxmox-UI -> VM $VMID -> Konsole oeffnen" \
   "  2) IPFire-Setup-Wizard durchklicken:" \
   "     Passwoerter, Zeitzone, RED=WAN (net0), GREEN=LAN (net1)" \
-  "  3) LAN-IP im Wizard vergeben, z. B. 192.168.10.1/24" \
+  "  3) LAN-IP im Wizard vergeben, z. B. $SUGGESTED_LAN_IP/24" \
   "" \
   "Danach Web-UI:  https://<LAN-IP>:444  (admin)" \
   "Reboot-sicher: onboot=1 ist gesetzt."

@@ -87,6 +87,8 @@ case "$cmd" in
     while [ $# -gt 0 ]; do
       case "$1" in
         --onboot) sed -i "s/^onboot:.*/onboot: $2/" "$cfg"; grep -q '^onboot:' "$cfg" || echo "onboot: $2" >> "$cfg"; shift 2;;
+        --net0) sed -i "s/^net0:.*/net0: $2/" "$cfg"; shift 2;;
+        --net1) sed -i "s/^net1:.*/net1: $2/" "$cfg"; shift 2;;
         *) shift;;
       esac
     done
@@ -116,9 +118,25 @@ MOCK
 cat > "$FAKEBIN/ip" <<'MOCK'
 #!/usr/bin/env bash
 target="${@: -1}"
+case "$*" in
+  *"addr"*"dev"*)
+    if [ "$target" = "vmbr0" ]; then echo "    inet 10.120.1.11/24 brd 10.120.1.255 scope global vmbr0"; fi
+    exit 0
+    ;;
+esac
 case " $MOCK_BRIDGES " in *" $target "*) echo "$target: <BROADCAST>"; exit 0;; esac
+if [ -f "$MOCK_STATE/bridges" ] && grep -qx "$target" "$MOCK_STATE/bridges"; then
+  echo "$target: <BROADCAST>"; exit 0
+fi
 exit 1
 MOCK
+
+cat > "$FAKEBIN/ifreload" <<'MOCK'
+#!/usr/bin/env bash
+echo "ifreload $*" >> "$MOCK_STATE/calls.log"
+echo "vmbr1" >> "$MOCK_STATE/bridges"
+MOCK
+cp "$FAKEBIN/ifreload" "$FAKEBIN/ifup"
 
 cat > "$FAKEBIN/curl" <<'MOCK'
 #!/usr/bin/env bash
@@ -153,14 +171,69 @@ if run_mock >"$MOCK2_OUT" 2>&1; then ok "Mock-Lauf 2 erfolgreich (idempotent)"; 
 check "zweiter Lauf: kein zweites qm create" test "$(grep -c '^qm create' "$STATE/calls.log")" = "1"
 check "zweiter Lauf: vorhandene VM erkannt" grep -q "existiert bereits" "$MOCK2_OUT"
 
-echo "== Fehlfall: LAN-Bridge fehlt =="
-FAIL_OUT="$WORK/fail.out"
-if MOCK_BRIDGES="vmbr0" PATH="$FAKEBIN:$PATH" ISO_DIR="$WORK/iso2" bash "$SCRIPT" >"$FAIL_OUT" 2>&1; then
-  bad "fehlende LAN-Bridge wird abgebrochen"
+echo "== Szenario A: Single-NIC-Host (Auto-Fallback statt Abbruch) =="
+make_sysfs() { # $1 = sysfs-Dir, $2 = 1 wenn freie enp2s0 existiert
+  mkdir -p "$1/enp1s0/device" "$1/vmbr0/brif/enp1s0"
+  : > "$1/enp1s0/master"
+  if [ "$2" = "1" ]; then mkdir -p "$1/enp2s0/device"; fi
+}
+SA="$WORK/sa"; mkdir -p "$SA/state" "$SA/iso"
+make_sysfs "$SA/sysfs" 0
+printf 'auto vmbr0\niface vmbr0 inet static\n    bridge-ports enp1s0\n' > "$SA/interfaces"
+SA_OUT="$WORK/sa.out"
+if MOCK_STATE="$SA/state" MOCK_BRIDGES="vmbr0" SYS_CLASS_NET="$SA/sysfs" NET_INTERFACES_FILE="$SA/interfaces" \
+     PATH="$FAKEBIN:$PATH" ISO_DIR="$SA/iso" bash "$SCRIPT" >"$SA_OUT" 2>&1; then
+  ok "Single-NIC: Lauf erfolgreich (kein Abbruch)"
 else
-  ok "fehlende LAN-Bridge wird abgebrochen"
+  bad "Single-NIC: Lauf erfolgreich (kein Abbruch)"; cat "$SA_OUT"
 fi
-check "Fehlfall erklaert LAN-Bridge" grep -q "LAN-Bridge 'vmbr1' existiert nicht" "$FAIL_OUT"
+check "Single-NIC: Fallback-Warnung ausgegeben" grep -q "Single-Bridge-Labor" "$SA_OUT"
+check "Single-NIC: net1 auf vmbr0 verdrahtet" grep -q "^net1: virtio,bridge=vmbr0" "$SA/state/vm.120.config"
+if grep -q "iface vmbr1" "$SA/interfaces"; then bad "Single-NIC: interfaces-Datei unberuehrt"; else ok "Single-NIC: interfaces-Datei unberuehrt"; fi
+
+echo "== Szenario B: freie 2. NIC (Auto-Bridge) =="
+SB="$WORK/sb"; mkdir -p "$SB/state" "$SB/iso"
+make_sysfs "$SB/sysfs" 1
+printf 'auto vmbr0\niface vmbr0 inet static\n    bridge-ports enp1s0\n' > "$SB/interfaces"
+SB_OUT="$WORK/sb.out"
+if MOCK_STATE="$SB/state" MOCK_BRIDGES="vmbr0" SYS_CLASS_NET="$SB/sysfs" NET_INTERFACES_FILE="$SB/interfaces" \
+     PATH="$FAKEBIN:$PATH" ISO_DIR="$SB/iso" bash "$SCRIPT" >"$SB_OUT" 2>&1; then
+  ok "2-NIC: Lauf erfolgreich"
+else
+  bad "2-NIC: Lauf erfolgreich"; cat "$SB_OUT"
+fi
+check "2-NIC: freie NIC erkannt" grep -q "Freie 2. Kabel-NIC erkannt: enp2s0" "$SB_OUT"
+check "2-NIC: Bridge automatisch angelegt" grep -q "automatisch angelegt" "$SB_OUT"
+check "2-NIC: Stanza in interfaces-Datei" grep -q "bridge-ports enp2s0" "$SB/interfaces"
+check "2-NIC: Backup der interfaces-Datei" test -n "$(ls "$SB"/interfaces.bak.* 2>/dev/null)"
+check "2-NIC: ifreload aufgerufen" grep -q '^ifreload' "$SB/state/calls.log"
+check "2-NIC: net1 auf vmbr1 verdrahtet" grep -q "^net1: virtio,bridge=vmbr1" "$SB/state/vm.120.config"
+
+echo "== Szenario C: Labor-VM auf echte Bridge umverdrahten =="
+rm -f "$SA/state/vm.120.running"   # VM gestoppt simulieren
+make_sysfs "$SA/sysfs" 1           # 2. NIC dazugekommen
+SA2_OUT="$WORK/sa2.out"
+if MOCK_STATE="$SA/state" MOCK_BRIDGES="vmbr0" SYS_CLASS_NET="$SA/sysfs" NET_INTERFACES_FILE="$SA/interfaces" \
+     PATH="$FAKEBIN:$PATH" ISO_DIR="$SA/iso" bash "$SCRIPT" >"$SA2_OUT" 2>&1; then
+  ok "Upgrade-Lauf erfolgreich"
+else
+  bad "Upgrade-Lauf erfolgreich"; cat "$SA2_OUT"
+fi
+check "Upgrade: Verdrahtung korrigiert" grep -q "Verdrahtung wird korrigiert" "$SA2_OUT"
+check "Upgrade: net1 jetzt vmbr1" grep -q "^net1: virtio,bridge=vmbr1" "$SA/state/vm.120.config"
+check "Upgrade: weiterhin nur ein qm create" test "$(grep -c '^qm create' "$SA/state/calls.log")" = "1"
+
+echo "== Fehlfall: alles deaktiviert =="
+FAIL_OUT="$WORK/fail.out"
+mkdir -p "$WORK/sf/state"
+if MOCK_STATE="$WORK/sf/state" MOCK_BRIDGES="vmbr0" AUTO_CREATE_LAN_BRIDGE=0 SINGLE_BRIDGE_FALLBACK=0 LAB_SINGLE_BRIDGE=0 \
+     SYS_CLASS_NET="$SA/sysfs" NET_INTERFACES_FILE="$SA/interfaces" \
+     PATH="$FAKEBIN:$PATH" ISO_DIR="$WORK/iso2" bash "$SCRIPT" >"$FAIL_OUT" 2>&1; then
+  bad "ohne Auto-Features wird abgebrochen"
+else
+  ok "ohne Auto-Features wird abgebrochen"
+fi
+check "Fehlfall erklaert Optionen" grep -q "keine freie 2. Karte gefunden" "$FAIL_OUT"
 
 rm -rf "$WORK"
 echo
