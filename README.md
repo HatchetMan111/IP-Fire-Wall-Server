@@ -114,6 +114,57 @@ Nach dem Reboot startet IPFire von Disk und fragt der Reihe nach ab:
 4. **RED-Adresse/Verbindungstyp:** Hängt RED hinter der bestehenden FritzBox (Test-/Zwischenbetrieb), Verbindungstyp **DHCP** wählen — IPFire bezieht dann seine WAN-IP von der FritzBox (Doppel-NAT, für Tests ok). Erst im Produktiv-Umbau (Modem im Bridge-Mode direkt an RED) kommen die ISP-Zugangsdaten bzw. statischen Werte vom Provider hierher
 5. **DHCP-Server für GREEN aktivieren:** Haken setzen und einen Bereich **innerhalb** des GREEN-Subnetzes eintragen, z. B. `192.168.10.100`–`192.168.10.200`. Weder die `.1` (IPFire selbst) noch die `.255` (Broadcast) dürfen im Bereich liegen. Als DNS für die Clients die GREEN-IP von IPFire eintragen (IPFire betreibt einen DNS-Proxy)
 
+### Die Interface-Kette: von der Buchse bis zur Zone (Merkschema)
+
+Eine IPFire-„Schnittstelle“ besteht aus **vier Stufen hintereinander** — wenn es nicht läuft, ist fast immer eine Stufe falsch verdrahtet:
+
+`physische Buchse am Host → Proxmox-Bridge (vmbrX) → VM-Netzwerkkarte (net0/net1, VirtIO mit fester MAC) → IPFire-Zone (red0/green0) mit IP-Einstellung`
+
+**Merksätze vorab:**
+
+- Die **Bridge in Proxmox bekommt keine IP** (Ausnahme: die Management-Bridge `vmbr0` mit der Host-IP). IP-Adressen vergeben **nur** IPFire (RED/GREEN) und der DHCP-Server.
+- Die **MAC-Adressen der VM-NICs bleiben gleich**, wenn man später Bridges umverdrahtet. Deshalb gilt: Die Zuordnung im Wizard wird **einmal** richtig gemacht (nach MAC) und bleibt danach gültig.
+
+#### Jetzt: Labor mit einer physischen NIC (ProxSmartHome, VM 114)
+
+| Stufe | RED (WAN-Seite) | GREEN (LAN-Seite) |
+|---|---|---|
+| Physische Buchse | `enp1s0` — dasselbe Kabel (zum LAN-Switch/FritzBox-LAN) | `enp1s0` — dasselbe Kabel |
+| Proxmox-Bridge | `vmbr0` (trägt die Management-IP `10.120.1.11/24`) | `vmbr0` (dieselbe Bridge) |
+| VM-NIC (VirtIO) | `net0` — MAC `BC:24:11:4C:7A:0F` | `net1` — MAC `BC:24:11:18:C8:6C` |
+| IPFire-Zone | **RED** (`red0`): Verbindungstyp **DHCP** → bekommt eine IP aus dem FritzBox-Netz | **GREEN** (`green0`): statisch `192.168.10.1/24`, DHCP-Server aktiv (`192.168.10.100–200`) |
+
+Im Labor hängen RED und GREEN also am selben Kabel — trotzdem im Wizard **bewusst nach MAC zuordnen** (`…7A:0F` = RED, `…18:C8:6C` = GREEN). Dann bleibt die Zuordnung auch nach dem Produktiv-Umbau korrekt, ohne dass man den Wizard wiederholen muss. Test-Clients im Labor bekommen eine statische IP aus `192.168.10.0/24` mit Gateway/DNS `192.168.10.1`.
+
+#### Später: Produktiv mit zwei physischen NICs (empfohlene Aufteilung für ProxSmartHome)
+
+| Stufe | RED (WAN-Seite) | GREEN (LAN-Seite) |
+|---|---|---|
+| Physische Buchse | **neue 2. NIC** (z. B. `enp2s0` oder USB-NIC) ← Kabel vom **Modem/ONT** (Bridge-Mode) | **`enp1s0`** (bestehend) ← Kabel zum **LAN-Switch** |
+| Proxmox-Bridge | `vmbr1` (**keine IP**, nur der Port) | `vmbr0` (LAN + Proxmox-Management, IP erst nach erfolgreichem Test auf `192.168.10.11/24` umstellen) |
+| VM-NIC (VirtIO) | `net0` — MAC `BC:24:11:4C:7A:0F` | `net1` — MAC `BC:24:11:18:C8:6C` |
+| IPFire-Zone | **RED** (`red0`): Verbindungstyp nach Anschlussart — **DHCP** hinter Router-Modem, **PPPoE** bei DSL/ONT mit Provider-Zugangsdaten, **Static** nur mit fester IP + Gateway des Providers | **GREEN** (`green0`): statisch `192.168.10.1/255.255.255.0`, DHCP-Server aktiv, Bereich z. B. `192.168.10.100–200`, DNS der Clients = `192.168.10.1` |
+
+Die Host-Seite sieht danach in `/etc/network/interfaces` so aus (die `vmbr1`-Stanza legt das Script automatisch mit Backup an; `vmbr0` bleibt bis zum Management-Umzug unverändert):
+
+```text
+iface enp1s0 inet manual
+
+auto vmbr0
+iface vmbr0 inet static
+        address 10.120.1.11/24        # spaeter: 192.168.10.11/24, Gateway 192.168.10.1
+        gateway 10.120.1.1            # spaeter: 192.168.10.1
+        bridge-ports enp1s0
+
+auto vmbr1
+iface vmbr1 inet manual               # keine IP! reine Durchleitung zur VM (RED)
+        bridge-ports enp2s0           # hier steht die neue 2. NIC (Name je nach Host)
+        bridge-stp off
+        bridge-fd 0
+```
+
+**Checkliste im Wizard (Reihenfolge):** 1) Typ `GREEN + RED` → 2) RED = MAC von `net0`, GREEN = MAC von `net1` → 3) GREEN-IP/Maske → 4) RED-Typ (DHCP im Labor / PPPoE oder Static produktiv) → 5) DHCP-Server GREEN an + Bereich + DNS = GREEN-IP. **Danach prüfen:** In der IPFire-Web-UI unter *Status* die Interface-Übersicht (`red0`/`green0` mit Link) bzw. auf der Konsole `ip addr` — dort müssen `red0` und `green0` auftauchen (die Namen sind IPFire-intern, nicht `eth0`). Weitere Zonen (BLUE=WLAN, ORANGE=DMZ) erst wählen, wenn dafür auch eine dritte NIC/drittes VLAN existiert — für den Start genügen RED+GREEN.
+
 ### Phase 4: Anmelden und Prüfen
 
 1. Browser öffnen: **`https://<GREEN-IP>:444`** (z. B. `https://192.168.10.1:444`), Zertifikatswarnung akzeptieren, Login mit Benutzer **`admin`** + Phase-2-Passwort
