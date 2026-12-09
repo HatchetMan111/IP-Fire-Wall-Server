@@ -11,7 +11,7 @@
 # (Passwoerter, Zonen, LAN-IP) einmalig in der Proxmox-Konsole durchklicken.
 #
 # Einzeiler (auf dem Proxmox-Host, als root):
-#   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IPFire-Proxmox/main/install/ipfire.sh)"
+#   bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IP-Fire-Wall-Server/main/install/ipfire.sh)"
 #
 # Vorschau ohne Aenderungen am Host:
 #   DRY_RUN=1 bash install/ipfire.sh

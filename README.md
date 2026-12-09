@@ -2,6 +2,8 @@
 
 Erstellt per Einzeiler eine bootfertige [IPFire](https://www.ipfire.org/)-Firewall-VM auf einem Proxmox VE Host – im Stil der Proxmox VE Community Scripts.
 
+> **Hinweis:** Inoffizielles Community-Script. Keine Verbindung zum IPFire-Projekt oder zu Proxmox. Details zu Lizenz und Markenrechten im Abschnitt [„Lizenz & Rechtliches“](#lizenz--rechtliches) unten.
+
 **Warum VM statt LXC?** IPFire ist ein eigenes Firewall-Betriebssystem (kein Debian-Paket) und lässt sich nicht in einen LXC-Container installieren. Deshalb legt das Script eine VM mit zwei Netzwerkkarten an (WAN + LAN). Die Web-UI (Port 444) bringt IPFire selbst mit – es gibt kein separates App-Frontend und keinen Cloud-Zwang; nach dem ISO-Download läuft alles lokal.
 
 ## Einzeiler
@@ -9,13 +11,13 @@ Erstellt per Einzeiler eine bootfertige [IPFire](https://www.ipfire.org/)-Firewa
 Auf dem **Proxmox-Host als root** ausführen:
 
 ```bash
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IPFire-Proxmox/main/install/ipfire.sh)"
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IP-Fire-Wall-Server/main/install/ipfire.sh)"
 ```
 
 Erst nur schauen, was passieren würde (ändert nichts am Host):
 
 ```bash
-DRY_RUN=1 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IPFire-Proxmox/main/install/ipfire.sh)"
+DRY_RUN=1 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IP-Fire-Wall-Server/main/install/ipfire.sh)"
 ```
 
 ## Voraussetzungen
@@ -55,7 +57,7 @@ Reiner Labortest ohne zweite NIC: `LAB_SINGLE_BRIDGE=1` setzt WAN+LAN auf diesel
 Beispiel:
 
 ```bash
-LAN_BRIDGE=vmbr2 MEMORY=8192 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IPFire-Proxmox/main/install/ipfire.sh)"
+LAN_BRIDGE=vmbr2 MEMORY=8192 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/IP-Fire-Wall-Server/main/install/ipfire.sh)"
 ```
 
 ## Nach der Installation: Setup-Wizard (einmalig, ~5 Min.)
@@ -106,7 +108,7 @@ Bei Fehlern gibt das Script die **komplette Fehlerkette** aus (Exit-Code, Zeile,
 bash -x install/ipfire.sh        # oder den Einzeiler mit bash -x davor
 ```
 
-Offline testen (Mocks für `qm`/`pvesh`/, Dry-Run, Fehlfall fehlende LAN-Bridge):
+Offline testen (Mocks für `qm`/`pvesh`/`pvesm`/`ip`/`curl`, Dry-Run, Fehlfall fehlende LAN-Bridge):
 
 ```bash
 ./harness/run.sh
@@ -119,12 +121,20 @@ Offline testen (Mocks für `qm`/`pvesh`/, Dry-Run, Fehlfall fehlende LAN-Bridge)
 - [x] Mock-Lauf gegen simulierten Proxmox-Host inkl. Idempotenz (2. Lauf erstellt keine zweite VM) und Abbruch bei fehlender LAN-Bridge
 - [ ] **Live-Lauf auf einem echten Proxmox-Host – offen.** Erfordert die Klärung der zweiten Bridge/NIC auf dem Zielhost und den Setup-Wizard in der Konsole; danach Reboot-Test (VM-Host-Reboot → IPFire startet per `onboot`, Web-UI auf `:444` wieder erreichbar).
 
+## Lizenz & Rechtliches
+
+- Der **Code in diesem Repository** (Installer-Script, Test-Harness, diese Doku) steht unter der [MIT-Lizenz](./LICENSE) – Copyright (c) 2026 HatchetMan111. Die Software wird „as is“ ohne jede Gewährleistung bereitgestellt; für Schäden durch Fehlkonfiguration (z. B. falsche Bridge-/Zonen-Zuordnung im Setup-Wizard) wird keine Haftung übernommen. Vor dem Einsatz Backup von Proxmox-Konfig und VMs erstellen.
+- **IPFire selbst ist nicht Teil dieses Repos.** IPFire ist ein eigenes Open-Source-Projekt; es gelten die Lizenzbedingungen des IPFire-Projekts (siehe [ipfire.org](https://www.ipfire.org/)). Dieses Script enthält **keine IPFire-Binaries und kein ISO-Image** – es lädt die ISO zur Installationszeit direkt von den offiziellen Servern des IPFire-Projekts herunter. Es findet also keine Weiterverbreitung/Redistribution von IPFire über dieses Repo statt.
+- **Markenhinweis:** „IPFire“ ist eine Marke der jeweiligen Rechteinhaber (IPFire-Projekt / Lightning Wire Labs). Dieses Repository ist ein inoffizielles Community-Script und steht in **keiner Verbindung zu und wird nicht vom IPFire-Projekt unterstützt**. Die Nennung dient ausschließlich der beschreibenden Kennzeichnung des installierten Zielsystems.
+- **Proxmox VE** ist ein Produkt der Proxmox Server Solutions GmbH; auch hierzu besteht keine offizielle Verbindung. Community-Scripts-Stil bedeutet lediglich, dass Aufbau und Einzeiler-Aufruf dem bekannten community-scripts.github.io/ProxmoxVE-Muster folgen.
+
 ## Projektstruktur
 
 ```
-IPFire-Proxmox/
+IP-Fire-Wall-Server/
 ├── install/ipfire.sh     # der Einzeiler-Installer (VM via qm)
 ├── harness/run.sh        # Mock-/Dry-Run-Tests ohne Proxmox-Host
+├── LICENSE               # MIT-Lizenz des Installer-Codes
 └── README.md
 ```
 
